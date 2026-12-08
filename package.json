@@ -1,0 +1,43 @@
+{
+  "name": "kept-r3",
+  "version": "3.1.0",
+  "description": "Zero-dependency local conversational memory engine: 2D micro-block SSD paging, bilingual 11-dim retrieval, R3 materialized views, Program-Aided verification, and ARVB context budgeting.",
+  "main": "src/index.js",
+  "types": "src/index.d.ts",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "test": "node test/test_r3_stack.js",
+    "demo": "node examples/quickstart.js",
+    "audit": "node scripts/audit_release.js"
+  },
+  "keywords": [
+    "llm-memory",
+    "conversational-memory",
+    "rag",
+    "context-budgeting",
+    "arvb",
+    "materialized-views",
+    "bm25",
+    "local-first",
+    "zero-dependency",
+    "long-term-memory"
+  ],
+  "author": "Guangjin Zhang <yxue96753@gmail.com>",
+  "license": "SEE LICENSE IN LICENSE",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/YanXue54/kept-r3.git"
+  },
+  "files": [
+    "src/",
+    "examples/",
+    "benchmarks/",
+    "docs/",
+    "LICENSE",
+    "LICENSE-DOCS",
+    "README.md",
+    "README_ZH.md"
+  ]
+}

@@ -1,0 +1,10 @@
+node_modules/
+.DS_Store
+Thumbs.db
+*.log
+tmp/
+.tmp/
+demo-data/
+test-data/
+.env
+*.secret.json
