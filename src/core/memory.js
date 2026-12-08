@@ -5,7 +5,7 @@ const clamp = (x, lo = 0, hi = 1) => Math.max(lo, Math.min(hi, x));
 const lerp = (a, b, t) => a + (b - a) * t;
 const { stemEn, extractEnTokens, tokenizeCharNgrams, tokenizeBilingual, chunkMessage, formatDateTag, ZH_STOP_CHARS, isUtcDateMode } = require('./tokenize');
 
-// 记忆五层：情景/语义/关系/任务/工作（这是「记忆分型」，不是识海四层）
+// Five memory types: episodic / semantic / relational / task / working (distinct from the 4 activation strata).
 // 谁会淡：情景、任务走幂律；语义冻结（只被新事实覆盖，几十年不掉）；关系不随时间掉；工作状态只是当下
 const LAYERS = {
   episodic: { name: '情景记忆', desc: '一次具体经历', fades: true, slow: 1.0 },
@@ -15,7 +15,7 @@ const LAYERS = {
   working: { name: '工作状态', desc: '当前正在处理', fades: true, slow: 1 / 3.0 }
 };
 
-// 识海四层（P1-13 / A1）：只有「顶层意识」里的东西，她才说得出口
+// Four activation strata: only memories promoted to the active surface stratum enter direct recall.
 const SEA_LAYERS = {
   conscious: { name: '顶层意识', rank: 0, desc: '此刻在意识里，可以直接说' },
   active: { name: '活跃潜层', rank: 1, desc: '一叫就想起来，但不主动提' },
@@ -116,7 +116,7 @@ function newMemory(o) {
     kind: o.kind || (o.source === 'her_inference' ? 'claim' : 'fact'),
     source: o.source || 'user_said',
     wall_time: o.wall_time || o.t || now,
-    // 地点：她的人生里有几个地方反复出现（外婆家、灶间、那个店），连线靠它才连得起来
+    // Optional canonical location cue for cross-session place linking.
     place: o.place || '',
     // 情绪底色（warm/loss/shame/neglect/daily/craft/self_protect）：决定这件事「意味着什么」
     tag: o.tag || '',
@@ -162,7 +162,7 @@ function decay(m, now) {
 
 // 新近度：只看真实时间差（按小时算），跟数组下标/顺序无关。
 // 72 小时前就是 3 天前——跨天必须真的拉开差距，而不是「排在前面就更近」。
-// 半衰 168 小时（7 天）只影响「愿不愿意想起来」，和她的记性三档（D 通道）是两回事，别混。
+// 168-hour (7-day) recency half-life governs retrieval accessibility independently of long-term D decay.
 const RECENCY_HALF_LIFE_HOURS = 168;
 function recencyOf(m, now) {
   now = now || Date.now();
@@ -469,7 +469,7 @@ function indexCues(text) {
   return cues;
 }
 
-// 识海归属（P1-13）：纯读，不改状态。规则：
+// Activation stratum classification (pure read, no mutation):
 //   用户补过 / 手动钉住 -> 顶层意识；重要性 S>=0.6 -> 活跃潜层；其余 -> 稳定结构
 //   顶层意识只在「进来那一轮」停留，轮末由 demoteConscious() 下沉。
 function assignSeaLayer(m) {
@@ -1122,7 +1122,7 @@ class MemoryStore {
       });
     }).sort((a, b) => (b.archived ? 0 : 1) - (a.archived ? 0 : 1) || b.t - a.t);
   }
-  // 识海四层快照 + 种子库（patterns 只读镜像）
+  // Snapshot of the 4 activation strata + read-only pattern mirror
   seaView(patterns) {
     const out = { conscious: [], active: [], stable: 0, seed: [], counts: {} };
     for (const m of this.live()) {
@@ -1250,7 +1250,7 @@ function tokenJaccard(setA, setB) {
   return inter / (setA.size + setB.size - inter);
 }
 
-// 第 11 维辅助（取原稿 F3 识海「意义 S / 情绪 E / 创伤残留 E(t) / 巩固 C」之魂，只做柔性加权，绝不衰减、绝不乘 0）：
+// Dimension 11 soft cognitive salience boost (significance S, emotion E, consolidation C; additive soft weight, never decays raw text to 0):
 // 仅当保险箱旧记录或外部语料未显式附存 S/E 时，按中英重大事件与强情绪锚点做轻量估算（普通客观中性句得 0 分，绝不乱加分）。
 const TRAUMA_ZH_RE = /去世|离世|过世|葬礼|丧礼|跳楼|自杀|抢救|住院|手术|绝症|癌症|车祸|崩溃|分手|离婚|背叛|大哭|哭惨|绝望|不想活/;
 const TRAUMA_EN_RE = /\b(passed away|died|death|funeral|hospitalized|surgery|cancer|car accident|broke up|divorce|betrayed|heartbroken|devastated|panic attack|suicidal|trauma)\b/i;
@@ -1493,7 +1493,7 @@ function rankVaultCandidates(candidates, ctx, opts) {
       }
     }
 
-    // 5) 第 11 维：识海情绪 E + 意义 S + 创伤残留 E(t) + 巩固 C 软加权（绝不衰减原话、绝不乘 0）
+    // 5) Dim 11: Soft cognitive salience weight (emotion E, significance S, consolidation C; additive only)
     // 仅在内容/邻近相关性 > 0.08 时温和起效：客观查询由内容主导，模糊查询/近分竞争由「轻重与情绪」拉开差距。
     let emotionBoost = 0;
     if (dims.emotion && score > 0.08) {

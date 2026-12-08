@@ -9,8 +9,19 @@ const path = require('path');
 
 let _tmpSeq = 0;
 
+const _sleepI32 = (typeof SharedArrayBuffer === 'function' && typeof Atomics === 'object')
+  ? new Int32Array(new SharedArrayBuffer(4))
+  : null;
+
 function _sleepNs(ms) {
-  const waitNs = BigInt(Math.max(1, Math.round(ms)) * 1000000);
+  const waitMs = Math.max(1, Math.round(ms));
+  if (_sleepI32) {
+    try {
+      Atomics.wait(_sleepI32, 0, 0, waitMs);
+      return;
+    } catch (_) {}
+  }
+  const waitNs = BigInt(waitMs * 1000000);
   const t0 = process.hrtime.bigint();
   while (process.hrtime.bigint() - t0 < waitNs) {}
 }

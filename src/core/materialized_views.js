@@ -81,6 +81,7 @@ class EntityTimelineIndex {
     this.baseByEntity = new Map(); // entityKey -> Array<entry> (sorted asc by date)
     this.baseDf = new Map();       // entityKey -> exact corpus fact count
     this.ovByEntity = new Map();   // transient overlay entityKey -> Array<entry>
+    this._dirtyEntities = new Set(); // incrementally modified base keys pending sort
     this.totalBaseFacts = 0;
   }
 
@@ -112,12 +113,30 @@ class EntityTimelineIndex {
       // Skip storing giant buckets for hyper-common words (> 120 facts) to keep RAM tiny (< 5 MB at 61k facts!)
       if (df > 120) {
         if (this.baseByEntity.has(k)) this.baseByEntity.delete(k);
+        this._dirtyEntities.delete(k);
         continue;
       }
       let arr = this.baseByEntity.get(k);
       if (!arr) { arr = []; this.baseByEntity.set(k, arr); }
       arr.push(entry);
+      this._dirtyEntities.add(k);
     }
+  }
+
+  finalizeDirty() {
+    if (!this._dirtyEntities.size) return 0;
+    let sorted = 0;
+    for (const k of this._dirtyEntities) {
+      const arr = this.baseByEntity.get(k);
+      if (!arr) continue;
+      arr.sort((a, b) => a.date.localeCompare(b.date) || a.at - b.at);
+      if (arr.length > this.maxFactsPerEntity) {
+        this.baseByEntity.set(k, arr.slice(arr.length - this.maxFactsPerEntity));
+      }
+      sorted++;
+    }
+    this._dirtyEntities.clear();
+    return sorted;
   }
 
   finalizeBase() {
@@ -127,6 +146,7 @@ class EntityTimelineIndex {
         this.baseByEntity.set(k, arr.slice(arr.length - this.maxFactsPerEntity));
       }
     }
+    this._dirtyEntities.clear();
   }
 
   pushOverlay(facts) {
@@ -217,17 +237,30 @@ class EntityTimelineIndex {
     }
 
     // Score and expand selective timelines (strictly enforcing 2 <= df <= selectiveMaxDf to block 100k flooding!)
+    // Tie-break equal priority/df by specificity (multi-word compound entity > longer key > lexicographical)
+    // so e.g. "sony a7iv" wins cleanly over sub-tokens "sony" and "a7iv".
     const rankedKeys = Array.from(candKeys.entries())
       .map(([k, prio]) => {
         const tl = this.getEntityTimeline(k);
-        return { key: k, prio, df: tl.df, entries: tl.entries };
+        const wordCount = k.split(' ').length;
+        const specPrio = prio + (wordCount > 1 ? 0.05 : 0);
+        return { key: k, prio: specPrio, wordCount, df: tl.df, entries: tl.entries };
       })
       .filter(x => x.df >= 2 && x.df <= this.selectiveMaxDf && x.entries.length >= 2)
-      .sort((a, b) => (b.prio - a.prio) || (a.df - b.df));
+      .sort((a, b) =>
+        (b.prio - a.prio) ||
+        (a.df - b.df) ||
+        (b.wordCount - a.wordCount) ||
+        (b.key.length - a.key.length) ||
+        a.key.localeCompare(b.key)
+      );
 
     const siblingFacts = [];
     const seenSib = new Set(seenSeedIds);
     const timelineBlocks = [];
+    const emittedFactSets = []; // Array<Set<string>> for exact subset / Jaccard >= 0.80 deduplication
+    const matchedEntities = [];
+    const dedupJaccard = opts.dedupJaccard != null ? Number(opts.dedupJaccard) : 0.80;
 
     for (const item of rankedKeys) {
       let entries = item.entries;
@@ -248,12 +281,34 @@ class EntityTimelineIndex {
         }
       }
       if (timelineBlocks.length < maxBlocks && distinctSess.size >= 2 && entries.length <= 12) {
-        const rows = entries.map(e => `  * [${e.date}] ${e.fact}`).join('\n');
-        timelineBlocks.push(`[Entity Timeline: "${item.key}" — ${entries.length} records across ${distinctSess.size} sessions]\n${rows}`);
+        const curSet = new Set(entries.map(e => e.id ? String(e.id) : `${e.date}|${e.fact}`));
+        let isDup = false;
+        for (let ei = 0; ei < emittedFactSets.length; ei++) {
+          const prevSet = emittedFactSets[ei];
+          let overlap = 0;
+          for (const id of curSet) {
+            if (prevSet.has(id)) overlap++;
+          }
+          const union = curSet.size + prevSet.size - overlap;
+          const jaccard = union > 0 ? (overlap / union) : 0;
+          if (overlap === curSet.size || jaccard >= dedupJaccard) {
+            isDup = true;
+            break;
+          }
+        }
+        if (!isDup) {
+          emittedFactSets.push(curSet);
+          matchedEntities.push({ key: item.key, df: item.df });
+          const rows = entries.map(e => `  * [${e.date}] ${e.fact}`).join('\n');
+          timelineBlocks.push(`[Entity Timeline: "${item.key}" — ${entries.length} records across ${distinctSess.size} sessions]\n${rows}`);
+        }
       }
     }
 
-    return { siblingFacts, timelineBlocks, matchedEntities: rankedKeys.slice(0, 6).map(x => ({ key: x.key, df: x.df })) };
+    const finalMatched = matchedEntities.length
+      ? matchedEntities.slice(0, 6)
+      : rankedKeys.slice(0, 6).map(x => ({ key: x.key, df: x.df }));
+    return { siblingFacts, timelineBlocks, matchedEntities: finalMatched };
   }
 
   stats() {
@@ -295,6 +350,7 @@ class DomainPreferenceLedger {
   constructor() {
     this.baseByDomain = new Map(); // domain -> Array<prefFact>
     this.ovByDomain = new Map();
+    this._dirtyDomains = new Set();
     this.totalBasePrefs = 0;
   }
 
@@ -318,13 +374,28 @@ class DomainPreferenceLedger {
       let arr = this.baseByDomain.get(d);
       if (!arr) { arr = []; this.baseByDomain.set(d, arr); }
       arr.push(entry);
+      this._dirtyDomains.add(d);
     }
+  }
+
+  finalizeDirty() {
+    if (!this._dirtyDomains.size) return 0;
+    let sorted = 0;
+    for (const d of this._dirtyDomains) {
+      const arr = this.baseByDomain.get(d);
+      if (!arr) continue;
+      arr.sort((a, b) => (b.recorded_at - a.recorded_at) || b.date.localeCompare(a.date));
+      sorted++;
+    }
+    this._dirtyDomains.clear();
+    return sorted;
   }
 
   finalizeBase() {
     for (const arr of this.baseByDomain.values()) {
       arr.sort((a, b) => (b.recorded_at - a.recorded_at) || b.date.localeCompare(a.date));
     }
+    this._dirtyDomains.clear();
   }
 
   pushOverlay(facts) {
@@ -410,6 +481,16 @@ class DomainPreferenceLedger {
 // 3. ProgramAidedVerifier (Deterministic Deduplicated Counting / Sum / Day-Diff)
 // ============================================================================
 
+function _parseNumericValue(raw) {
+  if (raw == null || raw === '') return null;
+  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : null;
+  const s = String(raw).replace(/,/g, '').trim();
+  const m = s.match(/[-+]?\d+(?:\.\d+)?/);
+  if (!m) return null;
+  const n = Number(m[0]);
+  return Number.isFinite(n) ? n : null;
+}
+
 function parseStructuredVerificationJson(rawContent) {
   const s = String(rawContent || '').trim();
   if (!s) return null;
@@ -452,7 +533,7 @@ function reconcileProgramAidedAnswer(rawContent, query) {
     unique.push({
       date: dt,
       item: String(r.item || '').trim(),
-      value: (r.value != null && Number.isFinite(Number(r.value))) ? Number(r.value) : null
+      value: _parseNumericValue(r.value)
     });
   }
 
@@ -467,8 +548,7 @@ function reconcileProgramAidedAnswer(rawContent, query) {
     jsVal = (hasQty && allHaveNum)
       ? unique.reduce((acc, r) => acc + r.value, 0)
       : unique.length;
-    const modelNum = (parsed.computed_value != null && Number.isFinite(Number(parsed.computed_value)))
-      ? Number(parsed.computed_value) : null;
+    const modelNum = _parseNumericValue(parsed.computed_value);
     if (modelNum !== null && Math.abs(modelNum - jsVal) > 1e-6) {
       reconciled = true;
       const itemsSummary = unique.map(u => `${u.date ? `[${u.date}] ` : ''}${u.item}`).slice(0, 8).join('; ');
@@ -478,12 +558,11 @@ function reconcileProgramAidedAnswer(rawContent, query) {
     const nums = unique.filter(r => r.value !== null).map(r => r.value);
     if (nums.length === unique.length) {
       jsVal = Number(nums.reduce((a, b) => a + b, 0).toFixed(4));
-      const modelNum = (parsed.computed_value != null && Number.isFinite(Number(parsed.computed_value)))
-        ? Number(parsed.computed_value) : null;
+      const modelNum = _parseNumericValue(parsed.computed_value);
       if (modelNum !== null && Math.abs(modelNum - jsVal) > 1e-4) {
         reconciled = true;
-        const unit = (rawAnswer.match(/(?:\$|USD|dollars?|hours?|minutes?|miles?|km|kg|lbs?|books?|times?)/i) || [''])[0];
-        const fmt = unit === '$' ? `$${jsVal}` : (unit ? `${jsVal} ${unit}` : `${jsVal}`);
+        const unit = (rawAnswer.match(/(?:\$|¥|￥|元|USD|RMB|dollars?|hours?|minutes?|miles?|km|kg|lbs?|books?|times?)/i) || [''])[0];
+        const fmt = (unit === '$' || unit === '¥' || unit === '￥') ? `${unit}${jsVal}` : (unit ? `${jsVal} ${unit}` : `${jsVal}`);
         answer = `The verified total is ${fmt} (sum of ${nums.join(' + ')}).`;
       }
     }
@@ -493,8 +572,7 @@ function reconcileProgramAidedAnswer(rawContent, query) {
       .filter(x => /^\d{4}-\d{2}-\d{2}$/.test(x.dt) && Number.isFinite(x.ms));
     if (validDates.length === 2) {
       jsVal = Math.round(Math.abs(validDates[1].ms - validDates[0].ms) / 86400000);
-      const modelNum = (parsed.computed_value != null && Number.isFinite(Number(parsed.computed_value)))
-        ? Number(parsed.computed_value) : null;
+      const modelNum = _parseNumericValue(parsed.computed_value);
       if (modelNum !== null && Math.abs(modelNum - jsVal) > 1) {
         reconciled = true;
         answer = `There are ${jsVal} days between ${validDates[0].dt} and ${validDates[1].dt}.`;

@@ -10,8 +10,9 @@ const path = require('path');
 const { KeptR3 } = require('../src');
 
 const demoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kept-r3-demo-'));
-try {
-  const mem = new KeptR3({ dataDir: demoDir, blockSize: 32 });
+  let mem = null;
+  try {
+    mem = new KeptR3({ dataDir: demoDir, blockSize: 32 });
 
   // 1. Ingest asymmetric multi-session dialogue turns (short user facts + verbose assistant replies)
   mem.addTurns([
@@ -53,9 +54,11 @@ try {
   ]);
 
   // 3. Retrieve with 4-Key Paging + R3 Entity Timeline + ARVB Context Budgeting
+  // (Paper Eq.1 gates ARVB at n_user>=8 & n_asst>=8; pass forceArvb:true here to showcase windowing on this 4-turn demo)
   const res = mem.retrieve('What is my full history with the Sony A7IV and how many days between buying it and the Kyoto trip?', {
     budgetTokens: 1200,
-    refDate: '2026-05-01'
+    refDate: '2026-05-01',
+    forceArvb: true
   });
 
   console.log('=== Kept R3 Retrieval Stats ===');
@@ -76,6 +79,7 @@ try {
   const verified = mem.verifyAnswer(mockModelJson);
   console.log('\n=== R3 Program-Aided Verifier ===');
   console.log(verified);
-} finally {
-  fs.rmSync(demoDir, { recursive: true, force: true });
-}
+  } finally {
+    if (mem) mem.close();
+    fs.rmSync(demoDir, { recursive: true, force: true });
+  }

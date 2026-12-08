@@ -378,8 +378,8 @@ function reconsolidateEmotion(rec, emoCtx, nowMs) {
 
 // ---------------- Pillar 4: Closed-Loop Causal Policy Distiller (grow EXCLUSIVE) ----------------
 
-function _classifyHerStyle(herText) {
-  const s = String(herText || '').trim();
+function _classifyAssistantStyle(assistantText) {
+  const s = String(assistantText || '').trim();
   const qMarks = (s.match(/[？?]/g) || []).length;
   if (qMarks >= 2 || /怎么了|到底|为什么不|说清楚|是不是出事/i.test(s)) return 'probing_question';
   if (/别难过|抱抱|没事的|会好的|心疼|陪着你|辛苦了/i.test(s)) return 'direct_comfort';
@@ -523,8 +523,8 @@ class EvolutionStore {
       this.data.pendingTurn = null;
       return null;
     }
-    const herStyle = _classifyHerStyle(herReplyText);
-    this.data.pendingTurn = { userState: uState, herStyle, at: Number(nowMs) || Date.now() };
+    const assistantStyle = _classifyAssistantStyle(herReplyText);
+    this.data.pendingTurn = { userState: uState, herStyle: assistantStyle, at: Number(nowMs) || Date.now() };
     this.save();
     return this.data.pendingTurn;
   }

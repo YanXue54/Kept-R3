@@ -904,6 +904,44 @@ class QuantizedSessionIndex {
     }));
   }
 
+  /**
+   * Incrementally flushes newly added vectors (indices >= diskBaseCount) to the Int8 disk sidecar
+   * and atomically updates metadata files so session vectors survive cold restarts with bounded RAM.
+   */
+  flushDiskAppends(metaPath) {
+    if (!this.int8DiskPath) return 0;
+    const pending = this.count - this.diskBaseCount;
+    if (pending <= 0) return 0;
+    const dir = path.dirname(this.int8DiskPath);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    if (this._diskFd !== null) {
+      try { fs.closeSync(this._diskFd); } catch (_) {}
+      this._diskFd = null;
+    }
+    const flags = fs.existsSync(this.int8DiskPath) ? 'r+' : 'w+';
+    const wfd = fs.openSync(this.int8DiskPath, flags);
+    try {
+      for (let idx = this.diskBaseCount; idx < this.count; idx++) {
+        const qvec = this._overlayInt8.get(idx);
+        if (qvec) {
+          const buf = Buffer.from(qvec.buffer, qvec.byteOffset, qvec.byteLength);
+          fs.writeSync(wfd, buf, 0, buf.length, idx * this.dim);
+          this._overlayInt8.delete(idx);
+        } else {
+          const zeros = Buffer.alloc(this.dim);
+          fs.writeSync(wfd, zeros, 0, zeros.length, idx * this.dim);
+        }
+      }
+      try { fs.fsyncSync(wfd); } catch (_) {}
+    } finally {
+      fs.closeSync(wfd);
+    }
+    this.diskBaseCount = this.count;
+    this.saveDiskMeta(metaPath);
+    this._diskFd = fs.openSync(this.int8DiskPath, 'r');
+    return pending;
+  }
+
   loadDiskMeta(metaPath) {
     this.closeDisk();
     const meta = JSON.parse(fs.readFileSync(metaPath + '.ids.json', 'utf8'));
@@ -1011,8 +1049,7 @@ class QuantizedSessionIndex {
   }
 
   /**
-   * Gamma-Synchronized Cortical Semantic Links (ATL Fiber Tract, < 1 ms for <= 96 active nodes):
-   * Computes 1-bit SWAR Hamming-estimated cosine similarity among co-active fact IDs in pure RAM.
+   * Pairwise 1-bit SWAR Hamming-estimated cosine similarity links (< 1 ms for <= 96 active nodes).
    */
   buildCorticalLinks(idList, opts) {
     opts = opts || {};

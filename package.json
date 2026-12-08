@@ -1,7 +1,7 @@
 {
   "name": "kept-r3",
-  "version": "3.1.0",
-  "description": "Zero-dependency local conversational memory engine: 2D micro-block SSD paging, bilingual 11-dim retrieval, R3 materialized views, Program-Aided verification, and ARVB context budgeting.",
+  "version": "3.2.0",
+  "description": "Zero-dependency local conversational memory & retrieval engine (2D micro-block SSD paging, streaming K-way BM25 compaction, bilingual 11-dim ranking, quantized session vectors, R3 materialized views, ARVB context budgeting)",
   "main": "src/index.js",
   "types": "src/index.d.ts",
   "engines": {
@@ -10,32 +10,39 @@
   "scripts": {
     "test": "node test/test_r3_stack.js",
     "demo": "node examples/quickstart.js",
+    "bench": "node scripts/bench_scale.js",
+    "bench:100k": "node scripts/bench_scale.js --turns=100000",
     "audit": "node scripts/audit_release.js"
   },
   "keywords": [
     "llm-memory",
     "conversational-memory",
     "rag",
-    "context-budgeting",
-    "arvb",
-    "materialized-views",
-    "bm25",
     "local-first",
+    "bm25",
+    "materialized-views",
+    "arvb",
+    "context-budgeting",
     "zero-dependency",
-    "long-term-memory"
+    "nodejs"
   ],
-  "author": "Guangjin Zhang <yxue96753@gmail.com>",
+  "author": "Guangjin Zhang (YanXue54)",
   "license": "SEE LICENSE IN LICENSE",
   "repository": {
     "type": "git",
-    "url": "https://github.com/YanXue54/kept-r3.git"
+    "url": "https://github.com/YanXue54/Kept-R3.git"
   },
+  "bugs": {
+    "url": "https://github.com/YanXue54/Kept-R3/issues"
+  },
+  "homepage": "https://github.com/YanXue54/Kept-R3#readme",
   "files": [
     "src/",
     "examples/",
     "benchmarks/",
     "docs/",
     "LICENSE",
+    "LICENSE-ARVB-MIT",
     "LICENSE-DOCS",
     "README.md",
     "README_ZH.md"

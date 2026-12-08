@@ -1,3 +1,19 @@
+LAYERED LICENSING NOTICE FOR YanXue54/Kept-R3
+=============================================
+1. `src/core/presentation.js` (ARVB — Adaptive Role-Asymmetric Verbosity
+   Budgeting and deterministic post-retrieval context scaffolds) is licensed
+   under the **MIT License** (see `LICENSE-ARVB-MIT`), matching the accompanying
+   technical paper and `https://github.com/YanXue54/kept-eval`.
+2. `docs/` and `benchmarks/` (technical paper PDF and benchmark summaries) are
+   licensed under **CC BY-NC 4.0** (see `LICENSE-DOCS`).
+3. All remaining source code in this repository (Kept R1–R3 storage, SSD paging,
+   sharded BM25 postings, cognitive ranking, quantized session indexing, and R3
+   materialized views) is licensed under the **PolyForm Noncommercial License
+   1.0.0** below. Commercial use is strictly prohibited without prior written
+   authorization from the author (`yxue96753@gmail.com`).
+
+---
+
 PolyForm Noncommercial License 1.0.0
 ====================================
 

@@ -1,4 +1,10 @@
 'use strict';
+/**
+ * ARVB (Adaptive Role-Asymmetric Verbosity Budgeting) & Deterministic Context Scaffolds
+ *
+ * License: MIT License (consistent with the accompanying technical paper and YanXue54/kept-eval).
+ * See LICENSE-ARVB-MIT for full MIT terms.
+ */
 
 /**
  * Kept R1 / R1+ · Deterministic Evidence Presentation Layer (E -> E')
@@ -1011,12 +1017,15 @@ function _robustMeanChars(lens) {
 
 /**
  * Computes speaker length-skew statistics on a retrieved pool of sessions or turns.
- * Forward-skew gate activates iff rho = mu_asst / mu_user >= 2.0 and mu_asst >= 550 chars.
+ * Paper Eq. (1) / Algorithm 1 forward-skew gate activates iff:
+ *   n_user >= minTurnsPerRole (default 8) AND n_asst >= minTurnsPerRole (default 8)
+ *   AND rho = mu_asst / mu_user >= 2.0 AND mu_asst >= 550 chars.
  */
 function computeCorpusRoleSkew(sessions, opts) {
   opts = opts || {};
-  const minRho = Number(opts.minRho) || 2.0;
-  const minAsstMean = Number(opts.minAsstMean) || 550;
+  const minRho = opts.minRho != null ? Number(opts.minRho) : 2.0;
+  const minAsstMean = opts.minAsstMean != null ? Number(opts.minAsstMean) : 550;
+  const minTurnsPerRole = opts.minTurnsPerRole != null ? Math.max(1, Number(opts.minTurnsPerRole)) : 8;
   const uLens = [];
   const aLens = [];
   const list = Array.isArray(sessions) ? sessions : [];
@@ -1036,14 +1045,16 @@ function computeCorpusRoleSkew(sessions, opts) {
   const muUser = _robustMeanChars(uLens);
   const muAsst = _robustMeanChars(aLens);
   const rho = muUser > 0 ? (muAsst / muUser) : 0;
+  const hasEnoughTurns = uLens.length >= minTurnsPerRole && aLens.length >= minTurnsPerRole;
   return {
     muUser: Number(muUser.toFixed(1)),
     muAsst: Number(muAsst.toFixed(1)),
     rho: Number(rho.toFixed(3)),
     userTurns: uLens.length,
     asstTurns: aLens.length,
-    isForwardSkew: rho >= minRho && muAsst >= minAsstMean,
-    isReverseSkew: rho > 0 && rho < 1.0
+    minTurnsPerRole,
+    isForwardSkew: hasEnoughTurns && rho >= minRho && muAsst >= minAsstMean,
+    isReverseSkew: hasEnoughTurns && rho > 0 && rho < 1.0
   };
 }
 

@@ -424,8 +424,100 @@ class ShardedBlockStore {
     // Strict byte-and-count bounded LRU Block Cache: blockId -> { recs, bytes }
     this._lru = new Map();
     this._lruBytes = 0;
+    this._packFdPool = new Map(); // packPath -> fd (bounded read-only FD pool, max 16)
+    this._roleStats = { userTurns: 0, asstTurns: 0, userCappedChars: 0, asstCappedChars: 0 };
     this._loaded = false;
     this._stats = { diskReads: 0, cacheHits: 0, hotHits: 0, queries: 0, evictions: 0 };
+  }
+
+  _getPackReadFd(packPath) {
+    let fd = this._packFdPool.get(packPath);
+    if (fd != null) {
+      this._packFdPool.delete(packPath);
+      this._packFdPool.set(packPath, fd);
+      return fd;
+    }
+    while (this._packFdPool.size >= 16) {
+      const oldest = this._packFdPool.keys().next().value;
+      const oldFd = this._packFdPool.get(oldest);
+      this._packFdPool.delete(oldest);
+      try { fs.closeSync(oldFd); } catch (_) {}
+    }
+    fd = fs.openSync(packPath, 'r');
+    this._packFdPool.set(packPath, fd);
+    return fd;
+  }
+
+  _invalidatePackFd(packPath) {
+    const fd = this._packFdPool.get(packPath);
+    if (fd != null) {
+      this._packFdPool.delete(packPath);
+      try { fs.closeSync(fd); } catch (_) {}
+    }
+  }
+
+  /**
+   * Closes all cached read-only `.pack` and posting-segment file descriptors cleanly.
+   */
+  close() {
+    for (const fd of this._packFdPool.values()) {
+      try { fs.closeSync(fd); } catch (_) {}
+    }
+    this._packFdPool.clear();
+    if (this._postIndex && typeof this._postIndex.close === 'function') {
+      this._postIndex.close();
+    }
+  }
+
+  /**
+   * Returns corpus-wide speaker length-skew stats matching ARVB Paper Eq. (1) / Algorithm 1
+   * (`n_user >= 8 && n_asst >= 8 && mu_asst >= 550 && rho >= 2.0`), using per-turn 4000-char
+   * capping so a single giant pasted log cannot distort corpus role means.
+   */
+  getRoleStats(opts) {
+    this._ensureLoaded();
+    opts = opts || {};
+    const minRho = opts.minRho != null ? Number(opts.minRho) : 2.0;
+    const minAsstMean = opts.minAsstMean != null ? Number(opts.minAsstMean) : 550;
+    const minTurnsPerRole = opts.minTurnsPerRole != null ? Math.max(1, Number(opts.minTurnsPerRole)) : 8;
+    const rs = this._roleStats;
+    const muUser = rs.userTurns > 0 ? (rs.userCappedChars / rs.userTurns) : 0;
+    const muAsst = rs.asstTurns > 0 ? (rs.asstCappedChars / rs.asstTurns) : 0;
+    const rho = muUser > 0 ? (muAsst / muUser) : 0;
+    const hasEnough = rs.userTurns >= minTurnsPerRole && rs.asstTurns >= minTurnsPerRole;
+    return {
+      muUser: Number(muUser.toFixed(1)),
+      muAsst: Number(muAsst.toFixed(1)),
+      rho: Number(rho.toFixed(3)),
+      userTurns: rs.userTurns,
+      asstTurns: rs.asstTurns,
+      minTurnsPerRole,
+      isForwardSkew: hasEnough && rho >= minRho && muAsst >= minAsstMean,
+      isReverseSkew: hasEnough && rho > 0 && rho < 1.0
+    };
+  }
+
+  /**
+   * Compacts posting segments with physical tombstone reclamation (removes tombstoned records
+   * from compacted BM25 segments and updates live N / df statistics).
+   */
+  compactPostings() {
+    this._ensureLoaded();
+    if (!this.usePostingIndex || !this._postIndex) return false;
+    let dropKeys = null;
+    if (this.tombstoneIds.size > 0) {
+      dropKeys = new Set();
+      for (let bi = 0; bi < this.blocks.length; bi++) {
+        const hdr = this.blocks[bi];
+        const recs = this._readBlockPaged(hdr);
+        for (let li = 0; li < recs.length; li++) {
+          if (recs[li] && this.tombstoneIds.has(recs[li].id)) {
+            dropKeys.add((hdr.blockIdx != null ? hdr.blockIdx : bi) * 65536 + li);
+          }
+        }
+      }
+    }
+    return this._postIndex.compact({ dropKeys });
   }
 
   /**
@@ -485,6 +577,14 @@ class ShardedBlockStore {
       const raw = JSON.parse(fs.readFileSync(this.manifestFile, 'utf8'));
       if (!raw || typeof raw !== 'object') return;
       this._nextSeq = Number(raw.nextSeq) || 1;
+      if (raw.roleStats && typeof raw.roleStats === 'object') {
+        this._roleStats = {
+          userTurns: Number(raw.roleStats.userTurns) || 0,
+          asstTurns: Number(raw.roleStats.asstTurns) || 0,
+          userCappedChars: Number(raw.roleStats.userCappedChars) || 0,
+          asstCappedChars: Number(raw.roleStats.asstCappedChars) || 0
+        };
+      }
       if (Array.isArray(raw.tombstoneIds)) {
         for (const id of raw.tombstoneIds) if (id) this.tombstoneIds.add(String(id));
       }
@@ -779,7 +879,7 @@ class ShardedBlockStore {
         at,
         date: dateStr,
         domain,
-        role: r.role || 'user',
+        role: (r.role === 'assistant' || r.role === 'her') ? 'assistant' : 'user',
         kind: r.kind || 'turn',
         text: String(r.text),
         entities,
@@ -792,6 +892,14 @@ class ShardedBlockStore {
         vec: r.vec || null,
         sigB64: (r.vec && r.vec.length) ? u32ToBase64(quantizeVector1Bit(r.vec)) : (r.sigB64 || undefined)
       };
+      const cappedLen = Math.min(4000, rec.text.length);
+      if (rec.role === 'assistant') {
+        this._roleStats.asstTurns++;
+        this._roleStats.asstCappedChars += cappedLen;
+      } else {
+        this._roleStats.userTurns++;
+        this._roleStats.userCappedChars += cappedLen;
+      }
       const key = this.preserveChronology ? month : `${month}::${domain}`;
       let buf = this._buffers.get(key);
       if (!buf) { buf = []; this._buffers.set(key, buf); }
@@ -870,6 +978,7 @@ class ShardedBlockStore {
     fs.mkdirSync(this.packsDir, { recursive: true });
     const packRel = `${month}.pack`;
     const packPath = path.join(this.packsDir, packRel);
+    this._invalidatePackFd(packPath);
     const blockId = `blk_${month}_${domain}_${this._nextSeq++}`;
 
     const blockToks = new Set();
@@ -1106,6 +1215,7 @@ class ShardedBlockStore {
       schema: 'kept-r2-zonemap-v1',
       nextSeq: this._nextSeq,
       blockSize: this.blockSize,
+      roleStats: this._roleStats,
       tombstoneIds: Array.from(this.tombstoneIds),
       hotCore: cleanHot,
       reconOverlay: reconObj,
@@ -1205,9 +1315,8 @@ class ShardedBlockStore {
       return entry.recs;
     }
     const packPath = path.join(this.packsDir, hdr.packRel);
-    let fd = null;
     try {
-      fd = fs.openSync(packPath, 'r');
+      const fd = this._getPackReadFd(packPath);
       const buf = Buffer.allocUnsafe(hdr.byteLen);
       let readTotal = 0;
       while (readTotal < hdr.byteLen) {
@@ -1250,9 +1359,8 @@ class ShardedBlockStore {
       }
       return recs;
     } catch (e) {
+      this._invalidatePackFd(packPath);
       return [];
-    } finally {
-      if (fd !== null) { try { fs.closeSync(fd); } catch (_) {} }
     }
   }
 

@@ -622,7 +622,7 @@ class Vault {
       text: String(entry.text || '').slice(0, 4000)
     };
     if (entry.kind) rec.kind = String(entry.kind);
-    // 可选附存识海意义 S / 情绪 E / 效价 / 创伤标记（绝不改原话文本，老数据完全向后兼容）
+    // Optional cognitive salience metadata (S / E / valence; verbatim text untouched, backward-compatible)
     if (entry.S != null && isFinite(Number(entry.S))) rec.S = Number(Number(entry.S).toFixed(3));
     if (entry.E != null && isFinite(Number(entry.E))) rec.E = Number(Number(entry.E).toFixed(3));
     if (entry.valence != null && isFinite(Number(entry.valence))) rec.valence = Number(Number(entry.valence).toFixed(3));

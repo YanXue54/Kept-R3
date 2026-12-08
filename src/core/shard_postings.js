@@ -23,11 +23,149 @@
 const fs = require('fs');
 const path = require('path');
 const { tokenizeBilingual, annotateRelativeDates } = require('./tokenize');
-const { writeJsonAtomic } = require('./atomic_fs');
+const { writeJsonAtomic, writeFileAtomic } = require('./atomic_fs');
 
 const FENCE_STRIDE = 64;
 const ENTRY_BYTES = 8; // u32LE blockIdx + u16LE localIdx + u8 tf + u8 meta
 const MAX_SEGMENTS_BEFORE_COMPACT = 8;
+const STREAM_CHUNK_BYTES = 64 * 1024;
+const MAX_CACHED_SEG_FDS = 16;
+
+/**
+ * UTF-8-safe bounded-RAM streaming reader for sorted `.lex` files (`term\toff\tcnt\n`).
+ * Splits strictly on 0x0A newline bytes before decoding UTF-8, guaranteeing zero multi-byte splits.
+ */
+class LexStreamReader {
+  constructor(filePath) {
+    this.fd = fs.openSync(filePath, 'r');
+    this.buf = Buffer.allocUnsafe(STREAM_CHUNK_BYTES);
+    this.leftover = Buffer.alloc(0);
+    this.eof = false;
+    this.queue = [];
+    this.qIdx = 0;
+    this.current = null;
+    this.advance();
+  }
+
+  _refill() {
+    while (this.qIdx >= this.queue.length && !this.eof) {
+      const n = fs.readSync(this.fd, this.buf, 0, STREAM_CHUNK_BYTES, null);
+      if (n <= 0) {
+        this.eof = true;
+        if (this.leftover.length > 0) {
+          const line = this.leftover.toString('utf8');
+          this.leftover = Buffer.alloc(0);
+          if (line) {
+            this.queue = [line];
+            this.qIdx = 0;
+          }
+        }
+        return;
+      }
+      const chunk = this.leftover.length > 0
+        ? Buffer.concat([this.leftover, this.buf.subarray(0, n)])
+        : this.buf.subarray(0, n);
+      const lastNl = chunk.lastIndexOf(0x0A);
+      if (lastNl < 0) {
+        this.leftover = Buffer.from(chunk);
+        continue;
+      }
+      const complete = chunk.subarray(0, lastNl).toString('utf8');
+      this.leftover = lastNl + 1 < chunk.length ? Buffer.from(chunk.subarray(lastNl + 1)) : Buffer.alloc(0);
+      this.queue = complete.split('\n');
+      this.qIdx = 0;
+    }
+  }
+
+  advance() {
+    while (true) {
+      if (this.qIdx >= this.queue.length) {
+        this._refill();
+        if (this.qIdx >= this.queue.length) {
+          this.current = null;
+          return null;
+        }
+      }
+      const ln = this.queue[this.qIdx++];
+      if (!ln) continue;
+      const p1 = ln.indexOf('\t');
+      const p2 = p1 >= 0 ? ln.indexOf('\t', p1 + 1) : -1;
+      if (p1 < 0 || p2 < 0) continue;
+      this.current = {
+        term: ln.slice(0, p1),
+        off: Number(ln.slice(p1 + 1, p2)),
+        cnt: Number(ln.slice(p2 + 1))
+      };
+      return this.current;
+    }
+  }
+
+  close() {
+    if (this.fd !== null) {
+      try { fs.closeSync(this.fd); } catch (_) {}
+      this.fd = null;
+    }
+  }
+}
+
+class BufferedFdWriter {
+  constructor(filePath, capBytes) {
+    this.filePath = filePath;
+    this.fd = fs.openSync(filePath, 'w');
+    this.buf = Buffer.allocUnsafe(capBytes || (256 * 1024));
+    this.pos = 0;
+    this.totalBytes = 0;
+  }
+
+  writeBuffer(src, start, len) {
+    let s = start || 0;
+    let rem = len != null ? len : (src.length - s);
+    while (rem > 0) {
+      const avail = this.buf.length - this.pos;
+      if (rem <= avail) {
+        src.copy(this.buf, this.pos, s, s + rem);
+        this.pos += rem;
+        this.totalBytes += rem;
+        return;
+      }
+      if (avail > 0) {
+        src.copy(this.buf, this.pos, s, s + avail);
+        this.pos += avail;
+        this.totalBytes += avail;
+        s += avail;
+        rem -= avail;
+      }
+      this.flush();
+      if (rem >= this.buf.length) {
+        fs.writeSync(this.fd, src, s, rem);
+        this.totalBytes += rem;
+        return;
+      }
+    }
+  }
+
+  flush() {
+    if (this.pos > 0) {
+      fs.writeSync(this.fd, this.buf, 0, this.pos);
+      this.pos = 0;
+    }
+  }
+
+  closeAndSync() {
+    this.flush();
+    try { fs.fsyncSync(this.fd); } catch (_) {}
+    fs.closeSync(this.fd);
+    this.fd = null;
+  }
+
+  abort() {
+    if (this.fd !== null) {
+      try { fs.closeSync(this.fd); } catch (_) {}
+      this.fd = null;
+    }
+    try { fs.unlinkSync(this.filePath); } catch (_) {}
+  }
+}
 
 // Precomputed 128-entry log-quantized document length LUT (avoids Math.pow inside hot scoring loops)
 const DL_LUT = new Float32Array(128);
@@ -150,10 +288,10 @@ function writeSegmentFiles(dir, segId, sortedTerms, postingsMap) {
   }
   flushLexBlock();
 
-  fs.writeFileSync(postPath, postBuf);
+  writeFileAtomic(postPath, postBuf);
   const lexBuf = lexChunks.length ? Buffer.concat(lexChunks) : Buffer.alloc(0);
-  fs.writeFileSync(lexPath, lexBuf);
-  fs.writeFileSync(fencePath, fenceLines.length ? (fenceLines.join('\n') + '\n') : '', 'utf8');
+  writeFileAtomic(lexPath, lexBuf);
+  writeFileAtomic(fencePath, fenceLines.length ? (fenceLines.join('\n') + '\n') : '', 'utf8');
 
   return {
     meta: {
@@ -189,6 +327,84 @@ class ShardedPostingIndex {
     this._pendingDocs = 0;
     this._pendingWordLen = 0;
     this._pendingBlocks = 0;
+    this._fdPool = new Map(); // `${dir}::${id}` -> { lexFd, postFd }
+  }
+
+  _segPoolKey(seg) {
+    return `${seg.dir}::${seg.meta.id}`;
+  }
+
+  _getSegFds(seg) {
+    const key = this._segPoolKey(seg);
+    let pair = this._fdPool.get(key);
+    if (pair) {
+      this._fdPool.delete(key);
+      this._fdPool.set(key, pair);
+      return pair;
+    }
+    while (this._fdPool.size >= MAX_CACHED_SEG_FDS) {
+      const oldestKey = this._fdPool.keys().next().value;
+      const old = this._fdPool.get(oldestKey);
+      this._fdPool.delete(oldestKey);
+      if (old) {
+        try { fs.closeSync(old.lexFd); } catch (_) {}
+        try { fs.closeSync(old.postFd); } catch (_) {}
+      }
+    }
+    const lexFd = fs.openSync(path.join(seg.dir, seg.meta.lexFile), 'r');
+    let postFd;
+    try {
+      postFd = fs.openSync(path.join(seg.dir, seg.meta.postFile), 'r');
+    } catch (e) {
+      try { fs.closeSync(lexFd); } catch (_) {}
+      throw e;
+    }
+    pair = { lexFd, postFd };
+    this._fdPool.set(key, pair);
+    return pair;
+  }
+
+  _closeSegFds(segs) {
+    for (const seg of (segs || [])) {
+      const key = this._segPoolKey(seg);
+      const pair = this._fdPool.get(key);
+      if (pair) {
+        this._fdPool.delete(key);
+        try { fs.closeSync(pair.lexFd); } catch (_) {}
+        try { fs.closeSync(pair.postFd); } catch (_) {}
+      }
+    }
+  }
+
+  /**
+   * Releases all cached read-only segment file descriptors (safe to call before shutdown or directory cleanup).
+   */
+  close() {
+    for (const pair of this._fdPool.values()) {
+      try { fs.closeSync(pair.lexFd); } catch (_) {}
+      try { fs.closeSync(pair.postFd); } catch (_) {}
+    }
+    this._fdPool.clear();
+  }
+
+  _cleanupOrphanFiles() {
+    try {
+      if (!fs.existsSync(this.dir)) return;
+      const activeFiles = new Set(['segments.json']);
+      for (const s of this.segments) {
+        if (s && s.meta) {
+          activeFiles.add(s.meta.postFile);
+          activeFiles.add(s.meta.lexFile);
+          activeFiles.add(s.meta.fenceFile);
+        }
+      }
+      for (const name of fs.readdirSync(this.dir)) {
+        if (activeFiles.has(name)) continue;
+        if (/^seg_\d+\.(?:post|lex|fences)(?:\.tmp.*)?$/i.test(name) || /\.tmp\.\d+\.\d+$/i.test(name)) {
+          try { fs.unlinkSync(path.join(this.dir, name)); } catch (_) {}
+        }
+      }
+    } catch (_) {}
   }
 
   _ensureLoaded() {
@@ -208,6 +424,7 @@ class ShardedPostingIndex {
           this.segments.push({ meta: m, fences, dir: this.dir, blockIdxOffset: 0 });
         }
       }
+      this._cleanupOrphanFiles();
     } catch (_) {}
   }
 
@@ -286,54 +503,203 @@ class ShardedPostingIndex {
   }
 
   /**
-   * Merges all base segments into one clean sorted segment (keeps query segment fan-out O(1)).
+   * Streaming K-Way Merge Compaction (O(K) RAM, never loads full .lex or .post into heap!):
+   *   - Streams sorted `.lex` files from all K base segments in 64 KB chunks;
+   *   - Streams raw 8-byte `.post` slices in 64 KB chunks directly into `.tmp` output buffers;
+   *   - Optionally reclaims tombstoned records (`opts.isDropped(blockIdx, localIdx)` or `opts.dropKeys` Set)
+   *     and updates `totalDocs` / `totalWordLen` accurately;
+   *   - Calls `fsyncSync` + atomic rename + atomic `segments.json` swap before unlinking old segments.
    */
-  compact() {
+  compact(opts) {
     this._ensureLoaded();
-    if (this.segments.length <= 1) return false;
-    const merged = new Map();
+    opts = opts || {};
+    const dropSet = opts.dropKeys instanceof Set && opts.dropKeys.size > 0 ? opts.dropKeys : null;
+    const isDropped = typeof opts.isDropped === 'function'
+      ? opts.isDropped
+      : (dropSet ? ((bIdx, lIdx) => dropSet.has(bIdx * 65536 + lIdx)) : null);
+    if (this.segments.length <= 1 && !isDropped) return false;
+    if (!this.segments.length) return false;
+
     const oldSegs = this.segments.slice();
-    for (const seg of oldSegs) {
-      const lexPath = path.join(seg.dir, seg.meta.lexFile);
-      const postPath = path.join(seg.dir, seg.meta.postFile);
-      if (!fs.existsSync(lexPath) || !fs.existsSync(postPath)) continue;
-      const lexLines = fs.readFileSync(lexPath, 'utf8').split('\n');
-      const postBuf = fs.readFileSync(postPath);
-      for (let i = 0; i < lexLines.length; i++) {
-        const ln = lexLines[i];
-        if (!ln) continue;
-        const p1 = ln.indexOf('\t');
-        const p2 = ln.indexOf('\t', p1 + 1);
-        if (p1 < 0 || p2 < 0) continue;
-        const term = ln.slice(0, p1);
-        const off = Number(ln.slice(p1 + 1, p2));
-        const cnt = Number(ln.slice(p2 + 1));
-        let arr = merged.get(term);
-        if (!arr) { arr = []; merged.set(term, arr); }
-        let p = off;
-        for (let k = 0; k < cnt; k++) {
-          arr.push(
-            postBuf.readUInt32LE(p),
-            postBuf.readUInt16LE(p + 4),
-            postBuf[p + 6],
-            postBuf[p + 7]
-          );
-          p += ENTRY_BYTES;
+    this._closeSegFds(oldSegs);
+
+    const segId = this.nextSegId++;
+    const postFile = `seg_${segId}.post`;
+    const lexFile = `seg_${segId}.lex`;
+    const fenceFile = `seg_${segId}.fences`;
+    const tmpTag = `.tmp.${process.pid}.${segId}`;
+    const postTmp = path.join(this.dir, postFile + tmpTag);
+    const lexTmp = path.join(this.dir, lexFile + tmpTag);
+    const fenceTmp = path.join(this.dir, fenceFile + tmpTag);
+    const postFinal = path.join(this.dir, postFile);
+    const lexFinal = path.join(this.dir, lexFile);
+    const fenceFinal = path.join(this.dir, fenceFile);
+
+    fs.mkdirSync(this.dir, { recursive: true });
+    const cursors = [];
+    const postWriter = new BufferedFdWriter(postTmp, 256 * 1024);
+    const lexWriter = new BufferedFdWriter(lexTmp, 64 * 1024);
+    const ioBuf = Buffer.allocUnsafe(STREAM_CHUNK_BYTES);
+    const filterBuf = isDropped ? Buffer.allocUnsafe(STREAM_CHUNK_BYTES) : null;
+    const droppedDocDl = isDropped ? new Map() : null;
+
+    const fences = [];
+    const fenceLines = [];
+    let curLexLines = [];
+    let curFirstTerm = '';
+    let lexOff = 0;
+    let termCount = 0;
+    let totalEntries = 0;
+
+    const flushLexBlock = () => {
+      if (!curLexLines.length) return;
+      const blkBuf = Buffer.from(curLexLines.join('\n') + '\n', 'utf8');
+      lexWriter.writeBuffer(blkBuf, 0, blkBuf.length);
+      fences.push({ t: curFirstTerm, off: lexOff, len: blkBuf.length });
+      fenceLines.push(`${curFirstTerm}\t${lexOff}\t${blkBuf.length}`);
+      lexOff += blkBuf.length;
+      curLexLines = [];
+      curFirstTerm = '';
+    };
+
+    try {
+      for (const seg of oldSegs) {
+        const lexPath = path.join(seg.dir, seg.meta.lexFile);
+        const postPath = path.join(seg.dir, seg.meta.postFile);
+        if (!fs.existsSync(lexPath) || !fs.existsSync(postPath)) continue;
+        const reader = new LexStreamReader(lexPath);
+        const postFd = fs.openSync(postPath, 'r');
+        cursors.push({ reader, postFd });
+      }
+
+      while (true) {
+        let minTerm = null;
+        for (let i = 0; i < cursors.length; i++) {
+          const cur = cursors[i].reader.current;
+          if (cur && (minTerm === null || cur.term < minTerm)) {
+            minTerm = cur.term;
+          }
+        }
+        if (minTerm === null) break;
+
+        const startPostOff = postWriter.totalBytes;
+        let emittedCount = 0;
+
+        for (let i = 0; i < cursors.length; i++) {
+          const c = cursors[i];
+          while (c.reader.current && c.reader.current.term === minTerm) {
+            const { off, cnt } = c.reader.current;
+            let remBytes = cnt * ENTRY_BYTES;
+            let filePos = off;
+            while (remBytes > 0) {
+              const want = Math.min(remBytes, Math.floor(STREAM_CHUNK_BYTES / ENTRY_BYTES) * ENTRY_BYTES);
+              const nRead = fs.readSync(c.postFd, ioBuf, 0, want, filePos);
+              if (nRead <= 0) break;
+              const validBytes = Math.floor(nRead / ENTRY_BYTES) * ENTRY_BYTES;
+              if (!isDropped) {
+                postWriter.writeBuffer(ioBuf, 0, validBytes);
+                emittedCount += (validBytes / ENTRY_BYTES);
+              } else {
+                let fPos = 0;
+                for (let p = 0; p < validBytes; p += ENTRY_BYTES) {
+                  const bIdx = ioBuf.readUInt32LE(p);
+                  const lIdx = ioBuf.readUInt16LE(p + 4);
+                  if (isDropped(bIdx, lIdx)) {
+                    const dk = bIdx * 65536 + lIdx;
+                    if (!droppedDocDl.has(dk)) {
+                      droppedDocDl.set(dk, Math.round(DL_LUT[ioBuf[p + 7] >>> 1]));
+                    }
+                    continue;
+                  }
+                  ioBuf.copy(filterBuf, fPos, p, p + ENTRY_BYTES);
+                  fPos += ENTRY_BYTES;
+                  emittedCount++;
+                }
+                if (fPos > 0) postWriter.writeBuffer(filterBuf, 0, fPos);
+              }
+              filePos += validBytes;
+              remBytes -= validBytes;
+            }
+            c.reader.advance();
+          }
+        }
+
+        if (emittedCount > 0) {
+          if (!curLexLines.length) curFirstTerm = minTerm;
+          curLexLines.push(`${minTerm}\t${startPostOff}\t${emittedCount}`);
+          if (curLexLines.length >= FENCE_STRIDE) flushLexBlock();
+          termCount++;
+          totalEntries += emittedCount;
         }
       }
-    }
-    const sortedTerms = Array.from(merged.keys()).sort();
-    const segId = this.nextSegId++;
-    const built = writeSegmentFiles(this.dir, segId, sortedTerms, merged);
-    this.segments = [{ meta: built.meta, fences: built.fences, dir: this.dir, blockIdxOffset: 0 }];
-    this._saveManifest();
-    // Clean up superseded segment files safely
-    for (const seg of oldSegs) {
-      for (const f of [seg.meta.postFile, seg.meta.lexFile, seg.meta.fenceFile]) {
-        try { fs.unlinkSync(path.join(seg.dir, f)); } catch (_) {}
+
+      flushLexBlock();
+      postWriter.closeAndSync();
+      lexWriter.closeAndSync();
+      const fenceText = fenceLines.length ? (fenceLines.join('\n') + '\n') : '';
+      const fFd = fs.openSync(fenceTmp, 'w');
+      try {
+        fs.writeSync(fFd, fenceText, 0, 'utf8');
+        try { fs.fsyncSync(fFd); } catch (_) {}
+      } finally {
+        fs.closeSync(fFd);
       }
+
+      for (const c of cursors) {
+        c.reader.close();
+        try { fs.closeSync(c.postFd); } catch (_) {}
+      }
+
+      fs.renameSync(postTmp, postFinal);
+      fs.renameSync(lexTmp, lexFinal);
+      fs.renameSync(fenceTmp, fenceFinal);
+
+      if (opts.liveTotalDocs != null && Number.isFinite(Number(opts.liveTotalDocs))) {
+        this.totalDocs = Math.max(0, Number(opts.liveTotalDocs));
+        if (opts.liveTotalWordLen != null && Number.isFinite(Number(opts.liveTotalWordLen))) {
+          this.totalWordLen = Math.max(0, Number(opts.liveTotalWordLen));
+        }
+      } else if (droppedDocDl && droppedDocDl.size > 0) {
+        let dlSub = 0;
+        for (const dl of droppedDocDl.values()) dlSub += dl;
+        this.totalDocs = Math.max(0, this.totalDocs - droppedDocDl.size);
+        this.totalWordLen = Math.max(0, this.totalWordLen - dlSub);
+      }
+
+      this.segments = [{
+        meta: {
+          id: segId,
+          postFile,
+          lexFile,
+          fenceFile,
+          termCount,
+          entryCount: totalEntries,
+          postBytes: postWriter.totalBytes,
+          lexBytes: lexWriter.totalBytes,
+          fenceCount: fences.length
+        },
+        fences,
+        dir: this.dir,
+        blockIdxOffset: 0
+      }];
+      this._saveManifest();
+
+      for (const seg of oldSegs) {
+        for (const f of [seg.meta.postFile, seg.meta.lexFile, seg.meta.fenceFile]) {
+          try { fs.unlinkSync(path.join(seg.dir, f)); } catch (_) {}
+        }
+      }
+      return true;
+    } catch (err) {
+      for (const c of cursors) {
+        try { c.reader.close(); } catch (_) {}
+        try { fs.closeSync(c.postFd); } catch (_) {}
+      }
+      postWriter.abort();
+      lexWriter.abort();
+      try { fs.unlinkSync(fenceTmp); } catch (_) {}
+      throw err;
     }
-    return true;
   }
 
   /**
@@ -363,6 +729,7 @@ class ShardedPostingIndex {
 
   unmountOverlay(handle) {
     if (!handle || !Array.isArray(handle.segs)) return;
+    this._closeSegFds(handle.segs);
     const set = new Set(handle.segs);
     this._overlays = this._overlays.filter(s => !set.has(s));
     this._overlayDocs = Math.max(0, this._overlayDocs - (handle.totalDocs || 0));
@@ -393,136 +760,128 @@ class ShardedPostingIndex {
     const k1 = 1.5;
     const b = 0.75;
 
-    // Open each segment's lex & post FDs for this query and guarantee close in finally (Windows-safe)
+    // Reuse bounded read-only FD pool for immutable segments (zero open/close churn per query)
     const opened = [];
     let diskReadBytes = 0;
-    try {
-      for (let si = 0; si < allSegs.length; si++) {
-        const seg = allSegs[si];
-        if (!seg.fences || !seg.fences.length) continue;
-        const lexFd = fs.openSync(path.join(seg.dir, seg.meta.lexFile), 'r');
-        const postFd = fs.openSync(path.join(seg.dir, seg.meta.postFile), 'r');
-        opened.push({ seg, lexFd, postFd });
-      }
-      if (!opened.length) {
-        return { hits: [], dfMap: new Map(), N, avgdl, diskReadBytes: 0, segmentsScanned: 0 };
-      }
+    for (let si = 0; si < allSegs.length; si++) {
+      const seg = allSegs[si];
+      if (!seg.fences || !seg.fences.length) continue;
+      const pair = this._getSegFds(seg);
+      opened.push({ seg, lexFd: pair.lexFd, postFd: pair.postFd });
+    }
+    if (!opened.length) {
+      return { hits: [], dfMap: new Map(), N, avgdl, diskReadBytes: 0, segmentsScanned: 0 };
+    }
 
-      // Phase 1: Look up exact (postOff, postCount) in every segment's sparse fence lexicon
-      const dfMap = new Map();
-      const termLookups = []; // [{ term, totalDf, slices: [{ op, off, count }] }]
-      let maxPossibleIdf = 0;
+    // Phase 1: Look up exact (postOff, postCount) in every segment's sparse fence lexicon
+    const dfMap = new Map();
+    const termLookups = []; // [{ term, totalDf, slices: [{ op, off, count }] }]
+    let maxPossibleIdf = 0;
 
-      for (let qi = 0; qi < qToks.length; qi++) {
-        const term = qToks[qi];
-        let totalDf = 0;
-        const slices = [];
-        for (let oi = 0; oi < opened.length; oi++) {
-          const op = opened[oi];
-          const fi = binarySearchFence(op.seg.fences, term);
-          if (fi < 0) continue;
-          const fence = op.seg.fences[fi];
-          const lBuf = Buffer.allocUnsafe(fence.len);
-          const nRead = fs.readSync(op.lexFd, lBuf, 0, fence.len, fence.off);
-          diskReadBytes += nRead;
-          const lines = lBuf.subarray(0, nRead).toString('utf8').split('\n');
-          for (let li = 0; li < lines.length; li++) {
-            const ln = lines[li];
-            if (!ln) continue;
-            const p1 = ln.indexOf('\t');
-            if (p1 < 0) continue;
-            const tStr = ln.slice(0, p1);
-            if (tStr === term) {
-              const p2 = ln.indexOf('\t', p1 + 1);
-              if (p2 > p1) {
-                const pOff = Number(ln.slice(p1 + 1, p2));
-                const pCnt = Number(ln.slice(p2 + 1));
-                if (pCnt > 0) {
-                  totalDf += pCnt;
-                  slices.push({ op, off: pOff, count: pCnt });
-                }
+    for (let qi = 0; qi < qToks.length; qi++) {
+      const term = qToks[qi];
+      let totalDf = 0;
+      const slices = [];
+      for (let oi = 0; oi < opened.length; oi++) {
+        const op = opened[oi];
+        const fi = binarySearchFence(op.seg.fences, term);
+        if (fi < 0) continue;
+        const fence = op.seg.fences[fi];
+        const lBuf = Buffer.allocUnsafe(fence.len);
+        const nRead = fs.readSync(op.lexFd, lBuf, 0, fence.len, fence.off);
+        diskReadBytes += nRead;
+        const lines = lBuf.subarray(0, nRead).toString('utf8').split('\n');
+        for (let li = 0; li < lines.length; li++) {
+          const ln = lines[li];
+          if (!ln) continue;
+          const p1 = ln.indexOf('\t');
+          if (p1 < 0) continue;
+          const tStr = ln.slice(0, p1);
+          if (tStr === term) {
+            const p2 = ln.indexOf('\t', p1 + 1);
+            if (p2 > p1) {
+              const pOff = Number(ln.slice(p1 + 1, p2));
+              const pCnt = Number(ln.slice(p2 + 1));
+              if (pCnt > 0) {
+                totalDf += pCnt;
+                slices.push({ op, off: pOff, count: pCnt });
               }
-              break;
             }
-            if (tStr > term) break;
+            break;
           }
-        }
-        dfMap.set(term, totalDf);
-        const idf = Math.log(1 + (N - totalDf + 0.5) / (totalDf + 0.5));
-        maxPossibleIdf += idf;
-        if (totalDf > 0) termLookups.push({ term, totalDf, idf, slices });
-      }
-
-      if (!termLookups.length) {
-        return { hits: [], dfMap, N, avgdl, diskReadBytes, segmentsScanned: opened.length };
-      }
-
-      // Phase 2: Read ONLY the exact binary posting slices for query tokens and score records in a tight loop!
-      const bm25Scores = new Map();
-      const matchedCnt = new Map();
-
-      for (let ti = 0; ti < termLookups.length; ti++) {
-        const tl = termLookups[ti];
-        const idf = tl.idf;
-        for (let si = 0; si < tl.slices.length; si++) {
-          const sl = tl.slices[si];
-          const byteLen = sl.count * ENTRY_BYTES;
-          const pBuf = Buffer.allocUnsafe(byteLen);
-          let got = 0;
-          while (got < byteLen) {
-            const n = fs.readSync(sl.op.postFd, pBuf, got, byteLen - got, sl.off + got);
-            if (n <= 0) break;
-            got += n;
-          }
-          diskReadBytes += got;
-          const blkOff = sl.op.seg.blockIdxOffset || 0;
-          const entries = Math.floor(got / ENTRY_BYTES);
-
-          for (let e = 0, p = 0; e < entries; e++, p += ENTRY_BYTES) {
-            const blockIdx = pBuf.readUInt32LE(p) + blkOff;
-            if (blockFilter && !blockFilter(blockIdx)) continue;
-            const localIdx = pBuf.readUInt16LE(p + 4);
-            const tf = pBuf[p + 6];
-            const meta = pBuf[p + 7];
-            const dl = DL_LUT[meta >>> 1];
-            const sc = idf * ((tf * (k1 + 1)) / (tf + k1 * (1 - b + b * (dl / avgdl))));
-            const key = blockIdx * 65536 + localIdx;
-            bm25Scores.set(key, (bm25Scores.get(key) || 0) + sc);
-            matchedCnt.set(key, (matchedCnt.get(key) || 0) + 1);
-          }
+          if (tStr > term) break;
         }
       }
+      dfMap.set(term, totalDf);
+      const idf = Math.log(1 + (N - totalDf + 0.5) / (totalDf + 0.5));
+      maxPossibleIdf += idf;
+      if (totalDf > 0) termLookups.push({ term, totalDf, idf, slices });
+    }
 
-      if (!bm25Scores.size) {
-        return { hits: [], dfMap, N, avgdl, diskReadBytes, segmentsScanned: opened.length };
-      }
+    if (!termLookups.length) {
+      return { hits: [], dfMap, N, avgdl, diskReadBytes, segmentsScanned: opened.length };
+    }
 
-      const bm25Scale = Math.max(1.5, maxPossibleIdf * 1.45);
-      const qLen = qToks.length;
-      const scored = [];
-      for (const [key, rawBm25] of bm25Scores.entries()) {
-        const normBm25 = Math.min(1, rawBm25 / bm25Scale);
-        const cov = (matchedCnt.get(key) || 0) / qLen;
-        const score = 0.80 * normBm25 + 0.20 * cov;
-        const localIdx = key & 0xFFFF;
-        const blockIdx = (key - localIdx) / 65536;
-        scored.push({ blockIdx, localIdx, score, bm25: rawBm25, normBm25, coverage: cov });
-      }
-      scored.sort((a, b2) => b2.score - a.score || b2.bm25 - a.bm25);
-      return {
-        hits: scored.slice(0, topK),
-        dfMap,
-        N,
-        avgdl,
-        diskReadBytes,
-        segmentsScanned: opened.length
-      };
-    } finally {
-      for (let i = 0; i < opened.length; i++) {
-        try { fs.closeSync(opened[i].lexFd); } catch (_) {}
-        try { fs.closeSync(opened[i].postFd); } catch (_) {}
+    // Phase 2: Read ONLY the exact binary posting slices for query tokens and score records in a tight loop!
+    const bm25Scores = new Map();
+    const matchedCnt = new Map();
+
+    for (let ti = 0; ti < termLookups.length; ti++) {
+      const tl = termLookups[ti];
+      const idf = tl.idf;
+      for (let si = 0; si < tl.slices.length; si++) {
+        const sl = tl.slices[si];
+        const byteLen = sl.count * ENTRY_BYTES;
+        const pBuf = Buffer.allocUnsafe(byteLen);
+        let got = 0;
+        while (got < byteLen) {
+          const n = fs.readSync(sl.op.postFd, pBuf, got, byteLen - got, sl.off + got);
+          if (n <= 0) break;
+          got += n;
+        }
+        diskReadBytes += got;
+        const blkOff = sl.op.seg.blockIdxOffset || 0;
+        const entries = Math.floor(got / ENTRY_BYTES);
+
+        for (let e = 0, p = 0; e < entries; e++, p += ENTRY_BYTES) {
+          const blockIdx = pBuf.readUInt32LE(p) + blkOff;
+          if (blockFilter && !blockFilter(blockIdx)) continue;
+          const localIdx = pBuf.readUInt16LE(p + 4);
+          const tf = pBuf[p + 6];
+          const meta = pBuf[p + 7];
+          const dl = DL_LUT[meta >>> 1];
+          const sc = idf * ((tf * (k1 + 1)) / (tf + k1 * (1 - b + b * (dl / avgdl))));
+          const key = blockIdx * 65536 + localIdx;
+          bm25Scores.set(key, (bm25Scores.get(key) || 0) + sc);
+          matchedCnt.set(key, (matchedCnt.get(key) || 0) + 1);
+        }
       }
     }
+
+    if (!bm25Scores.size) {
+      return { hits: [], dfMap, N, avgdl, diskReadBytes, segmentsScanned: opened.length };
+    }
+
+    const bm25Scale = Math.max(1.5, maxPossibleIdf * 1.45);
+    const qLen = qToks.length;
+    const scored = [];
+    for (const [key, rawBm25] of bm25Scores.entries()) {
+      const normBm25 = Math.min(1, rawBm25 / bm25Scale);
+      const cov = (matchedCnt.get(key) || 0) / qLen;
+      const score = 0.80 * normBm25 + 0.20 * cov;
+      const localIdx = key & 0xFFFF;
+      const blockIdx = (key - localIdx) / 65536;
+      scored.push({ blockIdx, localIdx, score, bm25: rawBm25, normBm25, coverage: cov });
+    }
+    scored.sort((a, b2) => b2.score - a.score || b2.bm25 - a.bm25);
+    return {
+      hits: scored.slice(0, topK),
+      dfMap,
+      N,
+      avgdl,
+      diskReadBytes,
+      segmentsScanned: opened.length
+    };
   }
 
   stats() {
